@@ -138,6 +138,7 @@ dotnet test
 ```
 
 Os 31 testes incluem:
+
 - **testes de unidade** das regras da ordem de produção
 - **testes de integração** que sobem a API inteira e usam um banco MariaDB real, criado só para os testes e apagado no final
 
