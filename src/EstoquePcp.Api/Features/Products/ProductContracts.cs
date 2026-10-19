@@ -1,0 +1,66 @@
+using EstoquePcp.Api.Domain;
+
+namespace EstoquePcp.Api.Features.Products;
+
+public sealed record CreateProductRequest(
+    string? Sku,
+    string? Name,
+    ProductType? Type,
+    string? Unit,
+    decimal UnitCost,
+    decimal MinQuantity);
+
+public sealed record UpdateProductRequest(string? Name, string? Unit, decimal UnitCost, decimal MinQuantity);
+
+public sealed record ProductResponse(
+    int Id,
+    string Sku,
+    string Name,
+    ProductType Type,
+    string Unit,
+    decimal UnitCost,
+    decimal Quantity,
+    decimal MinQuantity,
+    bool BelowMinimum);
+
+public sealed record BomItemRequest(int ComponentId, decimal Quantity);
+
+public sealed record BomItemResponse(int ComponentId, string Sku, string Name, string Unit, decimal Quantity, decimal UnitCost);
+
+public sealed record MovementResponse(
+    long Id,
+    MovementType Type,
+    decimal Quantity,
+    string Reason,
+    int? ProductionOrderId,
+    DateTime CreatedAt);
+
+internal sealed class ProductRow
+{
+    public int Id { get; init; }
+    public string Sku { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string Type { get; init; } = "";
+    public string Unit { get; init; } = "";
+    public decimal UnitCost { get; init; }
+    public decimal Quantity { get; init; }
+    public decimal MinQuantity { get; init; }
+
+    public ProductType ProductType => EnumText.Parse<ProductType>(Type);
+
+    public ProductResponse ToResponse() =>
+        new(Id, Sku, Name, ProductType, Unit, UnitCost, Quantity, MinQuantity, Quantity <= MinQuantity);
+}
+
+internal sealed class MovementRow
+{
+    public long Id { get; init; }
+    public string Type { get; init; } = "";
+    public decimal Quantity { get; init; }
+    public string Reason { get; init; } = "";
+    public int? ProductionOrderId { get; init; }
+    public DateTime CreatedAt { get; init; }
+
+    public MovementResponse ToResponse() =>
+        new(Id, EnumText.Parse<MovementType>(Type), Quantity, Reason, ProductionOrderId, CreatedAt);
+}
