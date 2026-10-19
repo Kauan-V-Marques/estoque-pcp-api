@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/EstoquePcp.Api/EstoquePcp.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/EstoquePcp.Tests/EstoquePcp.Tests.csproj" />
+  </Folder>
+</Solution>
