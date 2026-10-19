@@ -1,0 +1,21 @@
+services:
+  db:
+    image: mariadb:11.8
+    environment:
+      MARIADB_ROOT_PASSWORD: estoque
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: .
+    environment:
+      ConnectionStrings__Estoque: "Server=db;Port=3306;Database=estoque_pcp;User ID=root;Password=estoque"
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
