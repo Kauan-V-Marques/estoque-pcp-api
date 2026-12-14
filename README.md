@@ -50,6 +50,61 @@ tests/EstoquePcp.Tests
 └── *ApiTests.cs                   testes de integração (API + MariaDB)
 ```
 
+## Modelo de dados
+
+```mermaid
+erDiagram
+    products ||--o{ bom_items : "produto acabado"
+    products ||--o{ bom_items : "componente"
+    products ||--o{ production_orders : "fabricado em"
+    products ||--o{ stock_movements : "movimenta"
+    production_orders |o--o{ stock_movements : "gera"
+
+    products {
+        int id PK
+        varchar sku UK
+        enum type "raw_material | finished_good"
+        decimal unit_cost
+        decimal quantity "CHECK >= 0"
+        decimal min_quantity
+    }
+    bom_items {
+        int product_id PK, FK
+        int component_id PK, FK
+        decimal quantity "por unidade"
+    }
+    production_orders {
+        int id PK
+        int product_id FK
+        decimal quantity
+        enum status
+        decimal material_cost
+    }
+    stock_movements {
+        bigint id PK
+        int product_id FK
+        enum type "in | out"
+        decimal quantity
+        int production_order_id FK "opcional"
+    }
+```
+
+## Ciclo da ordem de produção
+
+```mermaid
+stateDiagram-v2
+    [*] --> planned: POST /api/production-orders
+    planned --> in_progress: /start
+    in_progress --> completed: /complete (material suficiente)
+    in_progress --> in_progress: /complete com falta de material (422, nada muda)
+    planned --> cancelled: /cancel
+    in_progress --> cancelled: /cancel
+    completed --> [*]
+    cancelled --> [*]
+```
+
+Ao concluir, tudo acontece em **uma transação**: a ordem e as matérias-primas são travadas (`FOR UPDATE`), as saídas e a entrada do produto acabado são gravadas em `stock_movements` e o custo de material é calculado. Se faltar qualquer item, a transação é desfeita.
+
 ## Endpoints
 
 | Método | Rota | Descrição |
