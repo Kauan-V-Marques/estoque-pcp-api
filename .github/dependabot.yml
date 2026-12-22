@@ -17,3 +17,7 @@ updates:
     directory: "/"
     schedule:
       interval: monthly
+    # The images must match the TargetFramework (net10.0); a new .NET major is upgraded by hand
+    ignore:
+      - dependency-name: "dotnet/*"
+        update-types: ["version-update:semver-major"]
