@@ -23,12 +23,20 @@ REST API for inventory control and **production planning and control (PPC, "PCP"
 
 - **Products:** raw materials and finished goods, with unique SKU, unit of measure, unit cost and minimum quantity
 - **Stock movements:** entries and exits with a reason and full history. The balance never goes negative, and the product row is locked (`SELECT ... FOR UPDATE`) so two simultaneous exits can't overdraw it
+  - every movement stores the **unit cost at the time it happened**, so reports value history correctly even after prices change
+  - purchase entries can carry the price paid (`unitCost`), which updates the product's **weighted average cost**
+- **Stock ledger:** all movements with filters (product, type, production order, period) and pagination, plus a **CSV export** ready for Excel, Power BI or pandas
 - **Bill of materials (BOM):** how much of each raw material goes into one unit of a finished good
 - **Production orders:** `planned` → `in_progress` → `completed` (or `cancelled`), with an optional due date
   - each order shows the requirement of every material and whether there is enough stock
   - on completion: raw materials are consumed, the finished good is added to stock, the material cost is computed and the product's unit cost becomes the weighted average of the existing stock and the new batch
   - if any material is short, **nothing changes** and the API answers with what is missing and how much
-- **Reports:** products below the minimum with a purchase suggestion, and stock valuation by product type
+- **Reports:**
+  - **low stock:** products at or below their reorder point, with a suggestion to restock up to twice the minimum (products without a minimum have no reorder point and are not listed)
+  - **material requirements (simplified MRP):** what all planned and in-progress orders will consume versus stock on hand, with the net purchase need and its estimated cost
+  - **ABC curve:** products ranked by consumption value in a period (A = first 80% of the value, B = up to 95%, C = the rest)
+  - **turnover:** entries, exits, average daily consumption and **days of cover** per product in a period
+  - **valuation:** stock value by product type
 - **Standard errors** as [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 422)
 - **Interactive docs** with OpenAPI + [Scalar](https://scalar.com) at `/scalar`, and a `/health` endpoint that checks the database
 
@@ -42,6 +50,9 @@ flowchart LR
     EP --> PR[ProductRepository]
     EP --> SS[StockService]
     EP --> POS[ProductionOrderService]
+    EP --> SRS[StockReportService<br/>ledger, MRP, ABC, turnover]
+    SRS --> AN[InventoryAnalytics<br/>pure report math]
+    SRS --> DB
     POS --> RULES[ProductionOrderRules<br/>pure domain logic]
     POS --> SS
     PR --> DB[(MariaDB 11.8)]
@@ -132,6 +143,7 @@ erDiagram
         int product_id FK
         enum type "in | out"
         decimal quantity "CHECK > 0"
+        decimal unit_cost "cost at the time of the movement"
         varchar reason
         int production_order_id FK "optional"
         datetime created_at
@@ -166,7 +178,12 @@ Orders can only be created for finished goods that already have a bill of materi
 | GET | `/api/products/{id}/movements?limit=` | Movement history |
 | GET / PUT | `/api/products/{id}/bom` | Bill of materials |
 | POST | `/api/stock/movements` | Stock entry or exit |
-| GET | `/api/stock/low` | Products below the minimum |
+| GET | `/api/stock/movements?productId=&type=&productionOrderId=&from=&to=&page=&pageSize=` | Stock ledger (paginated, newest first) |
+| GET | `/api/stock/movements.csv?productId=&type=&productionOrderId=&from=&to=` | Stock ledger as CSV |
+| GET | `/api/stock/low` | Products at or below the reorder point |
+| GET | `/api/stock/requirements?shortagesOnly=` | Material requirements of open orders |
+| GET | `/api/stock/abc?from=&to=&type=` | ABC curve by consumption value (default: last 30 days) |
+| GET | `/api/stock/turnover?from=&to=&type=` | Turnover and days of cover (default: last 30 days) |
 | GET | `/api/stock/valuation` | Stock valuation by type |
 | GET / POST | `/api/production-orders?status=` | List / create production orders |
 | GET | `/api/production-orders/{id}` | Order with material requirements |
@@ -176,6 +193,37 @@ Orders can only be created for finished goods that already have a bill of materi
 | GET | `/health` | Health check (runs `SELECT 1` on the database) |
 
 Enums travel as snake_case text in JSON and in query strings (`raw_material`, `in_progress`); an unknown value returns 400 with the allowed values.
+
+Paginated listings return an envelope with the totals:
+
+```json
+{ "items": [ ... ], "page": 1, "pageSize": 50, "totalItems": 137, "totalPages": 3 }
+```
+
+Report periods are inclusive dates (`from=2026-12-01&to=2026-12-31`). Without dates the reports use the last 30 days; a period can have at most 366 days.
+
+### Reports example
+
+```bash
+# what must be bought to run every open order
+curl "localhost:8080/api/stock/requirements?shortagesOnly=true"
+
+# ABC curve of raw materials in December and the ledger of one product as CSV
+curl "localhost:8080/api/stock/abc?type=raw_material&from=2026-12-01&to=2026-12-31"
+curl -o movements.csv "localhost:8080/api/stock/movements.csv?productId=1&from=2026-12-01"
+```
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-31",
+  "totalConsumptionValue": 820.0,
+  "items": [
+    { "productId": 1, "sku": "CHAPA-2MM", "consumedQuantity": 60, "consumptionValue": 750.0, "sharePercent": 91.46, "cumulativePercent": 91.46, "class": "A" },
+    { "productId": 2, "sku": "PARAF-M6", "consumedQuantity": 200, "consumptionValue": 70.0, "sharePercent": 8.54, "cumulativePercent": 100.0, "class": "B" }
+  ]
+}
+```
 
 ## Example: manufacturing 50 wall brackets
 
@@ -248,12 +296,12 @@ docker compose up -d db
 dotnet test
 ```
 
-31 test cases:
+65 test cases:
 
-- **Unit tests** for the production order rules (lifecycle transitions, material requirements and cost)
+- **Unit tests** for the production order rules (lifecycle transitions, material requirements and cost) and for the report math (ABC classification, days of cover, reorder suggestion, report periods, pagination, CSV escaping)
 - **Integration tests** that boot the whole API with `WebApplicationFactory` and use a real MariaDB database, created just for the test run and dropped at the end
 
-They cover validation, duplicated SKU, insufficient stock, the full production flow and shortages with no side effects. To run them against another server, set `TEST_MARIADB` (e.g. `Server=127.0.0.1;Port=3307;User ID=root;Password=secret`).
+They cover validation, duplicated SKU, insufficient stock, the full production flow and shortages with no side effects, purchase costing, the paginated ledger and its CSV export, and every report (low stock, material requirements, ABC, turnover). To run them against another server, set `TEST_MARIADB` (e.g. `Server=127.0.0.1;Port=3307;User ID=root;Password=secret`).
 
 On GitHub Actions the build runs with warnings as errors, the tests run against a MariaDB 11.8 service container and publish a TRX report as an artifact, and the Docker image is built on every push. Dependabot keeps NuGet packages, GitHub Actions and Docker base images up to date.
 
@@ -262,15 +310,16 @@ On GitHub Actions the build runs with warnings as errors, the tests run against 
 ```text
 src/EstoquePcp.Api
 ├── Data/            connection factory, migrator and SQL scripts (Migrations/)
-├── Domain/          enums, exceptions, validator and production order rules
+├── Domain/          enums, exceptions, validator, paging, production order rules and report math
 ├── Features/
 │   ├── Products/          products, movement history and bill of materials
-│   ├── Stock/             stock movements and reports
+│   ├── Stock/             stock movements, ledger and analytical reports
 │   └── ProductionOrders/  production order lifecycle
-├── Infrastructure/  exception to Problem Details translation
+├── Infrastructure/  exception to Problem Details translation, CSV writer
 └── Program.cs
 tests/EstoquePcp.Tests
 ├── ProductionOrderRulesTests.cs   unit tests for the rules
+├── InventoryAnalyticsTests.cs     unit tests for the report math
 └── *ApiTests.cs                   integration tests (API + MariaDB)
 ```
 

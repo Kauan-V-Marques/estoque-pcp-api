@@ -57,7 +57,11 @@ public class ProductionOrderApiTests(ApiFactory factory) : ApiTestBase(factory)
         Assert.Equal(20m, product.UnitCost);
 
         var history = await ReadAsync<List<MovementResponse>>(await Client.GetAsync($"/api/products/{a.Id}/movements"));
-        Assert.Contains(history, m => m.Type == MovementType.Out && m.ProductionOrderId == order.Id && m.Quantity == 20m);
+        Assert.Contains(history, m => m.Type == MovementType.Out && m.ProductionOrderId == order.Id && m.Quantity == 20m && m.UnitCost == 2.5m);
+
+        // o lote produzido entra valorizado pelo custo de material por unidade (100,00 / 5)
+        var finishedHistory = await ReadAsync<List<MovementResponse>>(await Client.GetAsync($"/api/products/{finished.Id}/movements"));
+        Assert.Equal(20m, Assert.Single(finishedHistory).UnitCost);
     }
 
     [Fact]

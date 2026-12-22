@@ -25,6 +25,8 @@ builder.Services.AddSingleton(sp => new Db(
 builder.Services.AddSingleton<DatabaseMigrator>();
 builder.Services.AddScoped<ProductRepository>();
 builder.Services.AddScoped<StockService>();
+builder.Services.AddScoped<StockReportService>();
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<ProductionOrderService>();
 
 var app = builder.Build();

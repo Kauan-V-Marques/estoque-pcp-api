@@ -31,6 +31,7 @@ public sealed record MovementResponse(
     long Id,
     MovementType Type,
     decimal Quantity,
+    decimal UnitCost,
     string Reason,
     int? ProductionOrderId,
     DateTime CreatedAt);
@@ -49,7 +50,7 @@ internal sealed class ProductRow
     public ProductType ProductType => EnumText.Parse<ProductType>(Type);
 
     public ProductResponse ToResponse() =>
-        new(Id, Sku, Name, ProductType, Unit, UnitCost, Quantity, MinQuantity, Quantity <= MinQuantity);
+        new(Id, Sku, Name, ProductType, Unit, UnitCost, Quantity, MinQuantity, MinQuantity > 0 && Quantity <= MinQuantity);
 }
 
 internal sealed class MovementRow
@@ -57,10 +58,11 @@ internal sealed class MovementRow
     public long Id { get; init; }
     public string Type { get; init; } = "";
     public decimal Quantity { get; init; }
+    public decimal UnitCost { get; init; }
     public string Reason { get; init; } = "";
     public int? ProductionOrderId { get; init; }
     public DateTime CreatedAt { get; init; }
 
     public MovementResponse ToResponse() =>
-        new(Id, EnumText.Parse<MovementType>(Type), Quantity, Reason, ProductionOrderId, CreatedAt);
+        new(Id, EnumText.Parse<MovementType>(Type), Quantity, UnitCost, Reason, ProductionOrderId, CreatedAt);
 }

@@ -87,7 +87,7 @@ public sealed class ProductRepository(Db db)
         await using var connection = await db.OpenAsync(ct);
         var rows = await connection.QueryAsync<MovementRow>(
             """
-            SELECT id, type, quantity, reason, production_order_id, created_at
+            SELECT id, type, quantity, unit_cost, reason, production_order_id, created_at
               FROM stock_movements
              WHERE product_id = @productId
              ORDER BY created_at DESC, id DESC

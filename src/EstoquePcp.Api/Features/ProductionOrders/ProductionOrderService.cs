@@ -129,16 +129,19 @@ public sealed class ProductionOrderService(Db db)
             throw new BusinessRuleException("Not enough raw material to complete the order.", new { shortages });
 
         var reason = $"Production order #{id}";
+        var costs = bom.ToDictionary(line => line.ComponentId, line => line.UnitCost);
         foreach (var requirement in requirements)
-            await StockService.ApplyMovementAsync(connection, transaction, requirement.ComponentId, -requirement.Required, reason, id);
+            await StockService.ApplyMovementAsync(
+                connection, transaction, requirement.ComponentId, -requirement.Required, reason, id, costs[requirement.ComponentId]);
 
-        var stockBefore = await StockService.LockQuantityAsync(connection, transaction, order.ProductId) ?? 0m;
-        var costBefore = await connection.ExecuteScalarAsync<decimal>(
-            "SELECT unit_cost FROM products WHERE id = @productId", new { productId = order.ProductId }, transaction);
-        await StockService.ApplyMovementAsync(connection, transaction, order.ProductId, order.Quantity, reason, id);
-
+        // O lote produzido entra valorizado pelo custo de material por unidade
         var materialCost = ProductionOrderRules.MaterialCost(order.Quantity, bom);
-        var unitCost = ProductionOrderRules.WeightedAverageCost(stockBefore, costBefore, order.Quantity, materialCost);
+        var before = await StockService.LockStockAsync(connection, transaction, order.ProductId)
+                     ?? throw new NotFoundException($"Product {order.ProductId} not found.");
+        await StockService.ApplyMovementAsync(
+            connection, transaction, order.ProductId, order.Quantity, reason, id, materialCost / order.Quantity);
+
+        var unitCost = ProductionOrderRules.WeightedAverageCost(before.Quantity, before.UnitCost, order.Quantity, materialCost);
         await connection.ExecuteAsync(
             """
             UPDATE production_orders
