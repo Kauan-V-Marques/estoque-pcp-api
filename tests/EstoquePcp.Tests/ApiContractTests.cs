@@ -67,7 +67,7 @@ public class ApiContractTests(ApiFactory factory) : ApiTestBase(factory)
     [Fact]
     public async Task Product_list_is_filtered_sorted_and_paginated()
     {
-        var prefix = $"PG{Guid.NewGuid():N}"[..10];
+        var prefix = $"PG{Guid.NewGuid():N}"[..10].ToUpperInvariant();
         foreach (var (suffix, minimum) in new[] { ("A", 0m), ("B", 5m), ("C", 0m) })
         {
             var response = await Client.PostAsJsonAsync("/api/products",
