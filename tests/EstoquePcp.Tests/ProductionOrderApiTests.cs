@@ -61,6 +61,33 @@ public class ProductionOrderApiTests(ApiFactory factory) : ApiTestBase(factory)
     }
 
     [Fact]
+    public async Task Completing_a_second_batch_averages_the_unit_cost_instead_of_replacing_it()
+    {
+        var (finished, a, _) = await CreateBracketAsync(stockA: 100m, stockB: 20m);
+
+        // 1º lote: 5 un a 20,00 cada (5 x (4 x 2,50 + 1 x 10,00) = 100,00)
+        var first = await CreateOrderAsync(finished.Id, 5m);
+        (await Client.PostAsync($"/api/production-orders/{first.Id}/start", null)).EnsureSuccessStatusCode();
+        (await Client.PostAsync($"/api/production-orders/{first.Id}/complete", null)).EnsureSuccessStatusCode();
+        Assert.Equal(20m, (await GetProductAsync(finished.Id)).UnitCost);
+
+        // a MP A sobe de 2,50 para 5,00: o 2º lote custa 5 x (4 x 5,00 + 1 x 10,00) = 150,00, ou 30,00 por unidade
+        var priceUpdate = await Client.PutAsJsonAsync($"/api/products/{a.Id}",
+            new UpdateProductRequest(a.Name, a.Unit, 5m, a.MinQuantity), Json);
+        priceUpdate.EnsureSuccessStatusCode();
+
+        var second = await CreateOrderAsync(finished.Id, 5m);
+        (await Client.PostAsync($"/api/production-orders/{second.Id}/start", null)).EnsureSuccessStatusCode();
+        var completed = await ReadAsync<ProductionOrderResponse>(
+            await Client.PostAsync($"/api/production-orders/{second.Id}/complete", null));
+
+        Assert.Equal(150m, completed.MaterialCost);
+        var product = await GetProductAsync(finished.Id);
+        Assert.Equal(10m, product.Quantity);
+        Assert.Equal(25m, product.UnitCost); // (5 x 20,00 + 150,00) / 10 un, não 30,00
+    }
+
+    [Fact]
     public async Task Shortage_blocks_completion_and_changes_nothing()
     {
         var (finished, a, b) = await CreateBracketAsync(stockA: 100m, stockB: 2m);

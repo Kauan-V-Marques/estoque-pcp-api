@@ -111,7 +111,8 @@ public sealed class ProductionOrderService(Db db)
 
     /// <summary>
     /// Conclui a ordem em uma única transação: consome as matérias-primas da lista de materiais,
-    /// dá entrada no produto acabado e grava o custo de material. Se faltar qualquer item, nada muda.
+    /// dá entrada no produto acabado e grava o custo de material. O custo unitário do produto passa a ser
+    /// a média ponderada entre o estoque que já existia e o lote produzido. Se faltar qualquer item, nada muda.
     /// </summary>
     public async Task<ProductionOrderResponse> CompleteAsync(int id, CancellationToken ct)
     {
@@ -131,10 +132,13 @@ public sealed class ProductionOrderService(Db db)
         foreach (var requirement in requirements)
             await StockService.ApplyMovementAsync(connection, transaction, requirement.ComponentId, -requirement.Required, reason, id);
 
-        await StockService.LockQuantityAsync(connection, transaction, order.ProductId);
+        var stockBefore = await StockService.LockQuantityAsync(connection, transaction, order.ProductId) ?? 0m;
+        var costBefore = await connection.ExecuteScalarAsync<decimal>(
+            "SELECT unit_cost FROM products WHERE id = @productId", new { productId = order.ProductId }, transaction);
         await StockService.ApplyMovementAsync(connection, transaction, order.ProductId, order.Quantity, reason, id);
 
         var materialCost = ProductionOrderRules.MaterialCost(order.Quantity, bom);
+        var unitCost = ProductionOrderRules.WeightedAverageCost(stockBefore, costBefore, order.Quantity, materialCost);
         await connection.ExecuteAsync(
             """
             UPDATE production_orders
@@ -142,7 +146,7 @@ public sealed class ProductionOrderService(Db db)
              WHERE id = @id;
             UPDATE products SET unit_cost = @unitCost WHERE id = @productId;
             """,
-            new { id, materialCost, unitCost = materialCost / order.Quantity, productId = order.ProductId },
+            new { id, materialCost, unitCost, productId = order.ProductId },
             transaction);
 
         await transaction.CommitAsync(ct);

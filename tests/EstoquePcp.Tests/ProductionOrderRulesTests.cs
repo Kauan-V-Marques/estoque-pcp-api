@@ -74,4 +74,28 @@ public class ProductionOrderRulesTests
         Assert.Equal(text, EnumText.ToText(type));
         Assert.Equal(type, EnumText.Parse<ProductType>(text));
     }
+
+    [Theory]
+    // sem estoque anterior: custo do lote
+    [InlineData(0, 0, 5, 100, 20)]
+    // 10 un a 30,00 + 5 un produzidas por 100,00 = 400,00 / 15 un
+    [InlineData(10, 30, 5, 100, 26.6667)]
+    // mesmo custo antes e depois: não muda
+    [InlineData(8, 20, 2, 40, 20)]
+    // saldo negativo não distorce a média
+    [InlineData(-3, 50, 4, 60, 15)]
+    public void Weighted_average_cost_blends_existing_stock_with_the_new_batch(
+        double currentQuantity, double currentCost, double addedQuantity, double addedTotal, double expected)
+    {
+        var cost = ProductionOrderRules.WeightedAverageCost(
+            (decimal)currentQuantity, (decimal)currentCost, (decimal)addedQuantity, (decimal)addedTotal);
+
+        Assert.Equal((decimal)expected, cost);
+    }
+
+    [Fact]
+    public void Weighted_average_cost_requires_a_positive_batch()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => ProductionOrderRules.WeightedAverageCost(10m, 5m, 0m, 0m));
+    }
 }

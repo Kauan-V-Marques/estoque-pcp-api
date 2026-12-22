@@ -37,4 +37,17 @@ public static class ProductionOrderRules
 
     public static decimal MaterialCost(decimal orderQuantity, IEnumerable<BomLine> bom) =>
         Math.Round(bom.Sum(line => line.QuantityPerUnit * orderQuantity * line.UnitCost), 2);
+
+    /// <summary>
+    /// Custo médio ponderado depois de uma entrada: (estoque atual x custo atual + custo do lote) / estoque final.
+    /// Sem estoque anterior (ou com saldo zerado), o custo passa a ser simplesmente o do lote.
+    /// </summary>
+    public static decimal WeightedAverageCost(decimal currentQuantity, decimal currentUnitCost, decimal addedQuantity, decimal addedTotalCost)
+    {
+        if (addedQuantity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(addedQuantity), "Added quantity must be positive.");
+
+        var stock = Math.Max(currentQuantity, 0m);
+        return Math.Round((stock * currentUnitCost + addedTotalCost) / (stock + addedQuantity), 4);
+    }
 }

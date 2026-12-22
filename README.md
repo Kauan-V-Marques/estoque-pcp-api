@@ -26,7 +26,7 @@ REST API for inventory control and **production planning and control (PPC, "PCP"
 - **Bill of materials (BOM):** how much of each raw material goes into one unit of a finished good
 - **Production orders:** `planned` → `in_progress` → `completed` (or `cancelled`), with an optional due date
   - each order shows the requirement of every material and whether there is enough stock
-  - on completion: raw materials are consumed, the finished good is added to stock, the material cost is computed and the product's unit cost is updated
+  - on completion: raw materials are consumed, the finished good is added to stock, the material cost is computed and the product's unit cost becomes the weighted average of the existing stock and the new batch
   - if any material is short, **nothing changes** and the API answers with what is missing and how much
 - **Reports:** products below the minimum with a purchase suggestion, and stock valuation by product type
 - **Standard errors** as [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 422)
