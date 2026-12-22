@@ -160,11 +160,12 @@ public class ProductionOrderApiTests(ApiFactory factory) : ApiTestBase(factory)
         var order = await CreateOrderAsync(finished.Id, 2m);
         await Client.PostAsync($"/api/production-orders/{order.Id}/start", null);
 
-        var inProgress = await ReadAsync<List<ProductionOrderResponse>>(
+        var inProgress = await ReadAsync<PagedResult<ProductionOrderResponse>>(
             await Client.GetAsync("/api/production-orders?status=in_progress"));
 
-        Assert.Contains(inProgress, o => o.Id == order.Id);
-        Assert.All(inProgress, o => Assert.Equal(ProductionOrderStatus.InProgress, o.Status));
+        Assert.Contains(inProgress.Items, o => o.Id == order.Id);
+        Assert.All(inProgress.Items, o => Assert.Equal(ProductionOrderStatus.InProgress, o.Status));
+        Assert.Equal(2, inProgress.Items.First(o => o.Id == order.Id).Materials.Count); // listas de materiais carregadas em lote
     }
 
     [Fact]

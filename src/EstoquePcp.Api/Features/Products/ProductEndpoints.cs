@@ -1,4 +1,6 @@
 using EstoquePcp.Api.Domain;
+using EstoquePcp.Api.Infrastructure;
+using Microsoft.AspNetCore.Http.HttpResults;
 
 namespace EstoquePcp.Api.Features.Products;
 
@@ -8,13 +10,28 @@ public static class ProductEndpoints
     {
         var group = app.MapGroup("/api/products").WithTags("Products");
 
-        group.MapGet("/", async (string? type, string? search, ProductRepository repository, CancellationToken ct) =>
-                TypedResults.Ok(await repository.ListAsync(EnumText.ParseFilter<ProductType>(type, "type"), search, ct)))
-            .WithSummary("Lists products, optionally filtered by type or by SKU/name.");
+        group.MapGet("/", async (
+                string? type, string? search, bool? belowMinimum, int? page, int? pageSize, string? sort,
+                ProductRepository repository, CancellationToken ct) =>
+            {
+                var query = new ProductListQuery(EnumText.ParseFilter<ProductType>(type, "type"), search, belowMinimum ?? false, sort);
+                return TypedResults.Ok(await repository.ListAsync(query, PageRequest.From(page, pageSize), ct));
+            })
+            .WithSummary("Lists products with filters (type, SKU/name, below minimum), sorting and pagination.")
+            .WithDescription("`sort` accepts name, sku, quantity, unitCost or updatedAt; prefix with '-' for descending (default: name).");
 
-        group.MapGet("/{id:int}", async (int id, ProductRepository repository, CancellationToken ct) =>
-                TypedResults.Ok(await repository.GetAsync(id, ct)))
-            .WithSummary("Gets a product with its current stock.");
+        group.MapGet("/{id:int}", async Task<Results<Ok<ProductResponse>, StatusCodeHttpResult>> (
+                int id, HttpContext http, ProductRepository repository, CancellationToken ct) =>
+            {
+                var product = await repository.GetAsync(id, ct);
+                var etag = ETags.For(product.Version);
+                http.Response.Headers.ETag = etag;
+                return ETags.Matches(http.Request.Headers.IfNoneMatch, etag)
+                    ? TypedResults.StatusCode(StatusCodes.Status304NotModified)
+                    : TypedResults.Ok(product);
+            })
+            .WithSummary("Gets a product with its current stock.")
+            .WithDescription("Returns an `ETag` with the product version; send it back in `If-None-Match` to get 304 when nothing changed.");
 
         group.MapPost("/", async (CreateProductRequest request, ProductRepository repository, CancellationToken ct) =>
             {
@@ -32,7 +49,8 @@ public static class ProductEndpoints
             })
             .WithSummary("Registers a product. Stock starts at zero and changes through stock movements.");
 
-        group.MapPut("/{id:int}", async (int id, UpdateProductRequest request, ProductRepository repository, CancellationToken ct) =>
+        group.MapPut("/{id:int}", async (
+                int id, UpdateProductRequest request, HttpContext http, ProductRepository repository, CancellationToken ct) =>
             {
                 new Validator()
                     .Check(!string.IsNullOrWhiteSpace(request.Name) && request.Name.Trim().Length <= 120, "name", "Name is required (max 120 characters).")
@@ -41,9 +59,13 @@ public static class ProductEndpoints
                     .Check(request.MinQuantity >= 0, "minQuantity", "Minimum quantity cannot be negative.")
                     .ThrowIfInvalid();
 
-                return TypedResults.Ok(await repository.UpdateAsync(id, request, ct));
+                var expectedVersion = ETags.ParseVersion(http.Request.Headers.IfMatch);
+                var product = await repository.UpdateAsync(id, request, expectedVersion, ct);
+                http.Response.Headers.ETag = ETags.For(product.Version);
+                return TypedResults.Ok(product);
             })
-            .WithSummary("Updates product data (stock is not changed here).");
+            .WithSummary("Updates product data (stock is not changed here).")
+            .WithDescription("Send `If-Match` with the ETag from GET for optimistic concurrency: a stale version returns 412.");
 
         group.MapGet("/{id:int}/movements", async (int id, int? limit, ProductRepository repository, CancellationToken ct) =>
                 TypedResults.Ok(await repository.ListMovementsAsync(id, Math.Clamp(limit ?? 50, 1, 500), ct)))

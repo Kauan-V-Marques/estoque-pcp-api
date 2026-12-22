@@ -29,6 +29,20 @@ public sealed class ApiExceptionHandler(IProblemDetailsService problemDetails) :
                 Detail = e.Message
             },
             BusinessRuleException e => BusinessRuleProblem(e),
+            PreconditionFailedException e => new ProblemDetails
+            {
+                Status = StatusCodes.Status412PreconditionFailed,
+                Title = "Precondition failed",
+                Detail = e.Message,
+                Extensions = { ["currentVersion"] = e.CurrentVersion }
+            },
+            // JSON malformado ou parâmetro que não converte (quando o binding lança, como em Development)
+            BadHttpRequestException e => new ProblemDetails
+            {
+                Status = e.StatusCode,
+                Title = "Invalid request",
+                Detail = e.Message
+            },
             _ => null
         };
 

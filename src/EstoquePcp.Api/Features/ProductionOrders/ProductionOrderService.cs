@@ -2,6 +2,7 @@ using Dapper;
 using EstoquePcp.Api.Data;
 using EstoquePcp.Api.Domain;
 using EstoquePcp.Api.Features.Stock;
+using EstoquePcp.Api.Infrastructure;
 using MySqlConnector;
 
 namespace EstoquePcp.Api.Features.ProductionOrders;
@@ -21,7 +22,26 @@ public sealed record ProductionOrderResponse(
     DateTime? StartedAt,
     DateTime? CompletedAt,
     IReadOnlyList<MaterialRequirement> Materials,
-    bool MaterialsAvailable);
+    bool MaterialsAvailable,
+    DateTime? CancelledAt,
+    DateTime UpdatedAt,
+    bool Overdue);
+
+/// <summary>Filtros da listagem de ordens (todos opcionais).</summary>
+public sealed record ProductionOrderListQuery(ProductionOrderStatus? Status, int? ProductId, bool Overdue, string? Sort);
+
+internal sealed class BomRow
+{
+    public int ProductId { get; init; }
+    public int ComponentId { get; init; }
+    public string Sku { get; init; } = "";
+    public string Name { get; init; } = "";
+    public decimal QuantityPerUnit { get; init; }
+    public decimal Available { get; init; }
+    public decimal UnitCost { get; init; }
+
+    public BomLine ToLine() => new(ComponentId, Sku, Name, QuantityPerUnit, Available, UnitCost);
+}
 
 internal sealed class OrderRow
 {
@@ -36,30 +56,76 @@ internal sealed class OrderRow
     public DateTime CreatedAt { get; init; }
     public DateTime? StartedAt { get; init; }
     public DateTime? CompletedAt { get; init; }
+    public DateTime? CancelledAt { get; init; }
+    public DateTime UpdatedAt { get; init; }
 
     public ProductionOrderStatus OrderStatus => EnumText.Parse<ProductionOrderStatus>(Status);
 }
 
-public sealed class ProductionOrderService(Db db)
+public sealed class ProductionOrderService(Db db, TimeProvider clock, EstoqueMetrics metrics)
 {
     private const string SelectOrder = """
         SELECT o.id, o.product_id, p.sku AS ProductSku, p.name AS ProductName, o.quantity, o.status,
-               o.due_date, o.material_cost, o.created_at, o.started_at, o.completed_at
+               o.due_date, o.material_cost, o.created_at, o.started_at, o.completed_at, o.cancelled_at, o.updated_at
           FROM production_orders o
           JOIN products p ON p.id = o.product_id
         """;
 
-    public async Task<IReadOnlyList<ProductionOrderResponse>> ListAsync(ProductionOrderStatus? status, CancellationToken ct)
-    {
-        await using var connection = await db.OpenAsync(ct);
-        var rows = await connection.QueryAsync<OrderRow>(
-            $"{SelectOrder} WHERE (@status IS NULL OR o.status = @status) ORDER BY o.created_at DESC, o.id DESC",
-            new { status = status is null ? null : EnumText.ToText(status.Value) });
+    private const string ListWhere = """
+         WHERE (@status IS NULL OR o.status = @status)
+           AND (@productId IS NULL OR o.product_id = @productId)
+           AND (@overdue = 0 OR (o.due_date < @today AND o.status IN ('planned', 'in_progress')))
+        """;
 
-        var result = new List<ProductionOrderResponse>();
-        foreach (var row in rows)
-            result.Add(ToResponse(row, await LoadBomAsync(connection, null, row.ProductId)));
-        return result;
+    private static readonly Dictionary<string, string> SortColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["createdAt"] = "o.created_at",
+        ["dueDate"] = "o.due_date",
+        ["quantity"] = "o.quantity",
+        ["updatedAt"] = "o.updated_at"
+    };
+
+    private DateOnly Today => DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+
+    /// <summary>
+    /// Lista paginada. As listas de materiais de todas as ordens da página são lidas em uma única consulta
+    /// (antes era uma consulta por ordem).
+    /// </summary>
+    public async Task<PagedResult<ProductionOrderResponse>> ListAsync(
+        ProductionOrderListQuery query, PageRequest page, CancellationToken ct)
+    {
+        var orderBy = SortSpec.ToOrderBy(query.Sort, "-createdAt", SortColumns, "o.id");
+        var today = Today;
+
+        await using var connection = await db.OpenAsync(ct);
+        using var results = await connection.QueryMultipleAsync(new CommandDefinition(
+            $"""
+             {SelectOrder}
+             {ListWhere}
+              ORDER BY {orderBy}
+              LIMIT @limit OFFSET @offset;
+             SELECT COUNT(*) FROM production_orders o
+             {ListWhere};
+             """,
+            new
+            {
+                status = query.Status is null ? null : EnumText.ToText(query.Status.Value),
+                productId = query.ProductId,
+                overdue = query.Overdue,
+                today = today.ToDateTime(TimeOnly.MinValue),
+                limit = page.PageSize,
+                offset = page.Offset
+            },
+            cancellationToken: ct));
+
+        var rows = (await results.ReadAsync<OrderRow>()).ToList();
+        var total = await results.ReadSingleAsync<long>();
+        var boms = await LoadBomsAsync(connection, rows.Select(r => r.ProductId));
+
+        var items = rows
+            .Select(row => ToResponse(row, boms.TryGetValue(row.ProductId, out var bom) ? bom : [], today))
+            .ToList();
+        return PagedResult<ProductionOrderResponse>.Create(items, page, total);
     }
 
     public async Task<ProductionOrderResponse> GetAsync(int id, CancellationToken ct)
@@ -67,7 +133,7 @@ public sealed class ProductionOrderService(Db db)
         await using var connection = await db.OpenAsync(ct);
         var row = await connection.QuerySingleOrDefaultAsync<OrderRow>($"{SelectOrder} WHERE o.id = @id", new { id })
                   ?? throw new NotFoundException($"Production order {id} not found.");
-        return ToResponse(row, await LoadBomAsync(connection, null, row.ProductId));
+        return ToResponse(row, await LoadBomAsync(connection, null, row.ProductId), Today);
     }
 
     public async Task<ProductionOrderResponse> CreateAsync(CreateProductionOrderRequest request, CancellationToken ct)
@@ -126,7 +192,10 @@ public sealed class ProductionOrderService(Db db)
         var requirements = ProductionOrderRules.CalculateRequirements(order.Quantity, bom);
         var shortages = requirements.Where(r => r.Shortage > 0).ToList();
         if (shortages.Count > 0)
+        {
+            metrics.OrderBlockedByShortage();
             throw new BusinessRuleException("Not enough raw material to complete the order.", new { shortages });
+        }
 
         var reason = $"Production order #{id}";
         var costs = bom.ToDictionary(line => line.ComponentId, line => line.UnitCost);
@@ -147,12 +216,17 @@ public sealed class ProductionOrderService(Db db)
             UPDATE production_orders
                SET status = 'completed', completed_at = NOW(6), material_cost = @materialCost
              WHERE id = @id;
-            UPDATE products SET unit_cost = @unitCost WHERE id = @productId;
+            UPDATE products SET unit_cost = @unitCost, version = version + 1 WHERE id = @productId;
             """,
             new { id, materialCost, unitCost, productId = order.ProductId },
             transaction);
 
         await transaction.CommitAsync(ct);
+
+        metrics.OrderCompleted(materialCost);
+        metrics.MovementRegistered(MovementType.Out, "production", requirements.Count);
+        metrics.MovementRegistered(MovementType.In, "production");
+
         return await GetAsync(id, ct);
     }
 
@@ -165,7 +239,7 @@ public sealed class ProductionOrderService(Db db)
         ProductionOrderRules.EnsureCanCancel(order.OrderStatus);
 
         await connection.ExecuteAsync(
-            "UPDATE production_orders SET status = 'cancelled' WHERE id = @id", new { id }, transaction);
+            "UPDATE production_orders SET status = 'cancelled', cancelled_at = NOW(6) WHERE id = @id", new { id }, transaction);
         await transaction.CommitAsync(ct);
 
         return await GetAsync(id, ct);
@@ -193,17 +267,42 @@ public sealed class ProductionOrderService(Db db)
         return lines.ToList();
     }
 
-    private static ProductionOrderResponse ToResponse(OrderRow row, IReadOnlyList<BomLine> bom)
+    private static async Task<Dictionary<int, IReadOnlyList<BomLine>>> LoadBomsAsync(
+        MySqlConnection connection, IEnumerable<int> productIds)
+    {
+        var ids = productIds.Distinct().ToArray();
+        if (ids.Length == 0)
+            return new Dictionary<int, IReadOnlyList<BomLine>>();
+
+        var rows = await connection.QueryAsync<BomRow>(
+            """
+            SELECT b.product_id AS ProductId, p.id AS ComponentId, p.sku, p.name, b.quantity AS QuantityPerUnit,
+                   p.quantity AS Available, p.unit_cost AS UnitCost
+              FROM bom_items b
+              JOIN products p ON p.id = b.component_id
+             WHERE b.product_id IN @ids
+             ORDER BY b.product_id, p.id
+            """,
+            new { ids });
+
+        return rows
+            .GroupBy(r => r.ProductId)
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<BomLine>)g.Select(r => r.ToLine()).ToList());
+    }
+
+    private static ProductionOrderResponse ToResponse(OrderRow row, IReadOnlyList<BomLine> bom, DateOnly today)
     {
         var finished = row.OrderStatus is ProductionOrderStatus.Completed or ProductionOrderStatus.Cancelled;
         IReadOnlyList<MaterialRequirement> materials =
             finished ? [] : ProductionOrderRules.CalculateRequirements(row.Quantity, bom);
+        DateOnly? dueDate = row.DueDate is null ? null : DateOnly.FromDateTime(row.DueDate.Value);
 
         return new ProductionOrderResponse(
             row.Id, row.ProductId, row.ProductSku, row.ProductName, row.Quantity, row.OrderStatus,
-            row.DueDate is null ? null : DateOnly.FromDateTime(row.DueDate.Value),
-            row.MaterialCost, row.CreatedAt, row.StartedAt, row.CompletedAt,
-            materials, materials.All(m => m.Shortage == 0));
+            dueDate, row.MaterialCost, row.CreatedAt, row.StartedAt, row.CompletedAt,
+            materials, materials.All(m => m.Shortage == 0),
+            row.CancelledAt, row.UpdatedAt,
+            Overdue: !finished && dueDate < today);
     }
 }
 
@@ -213,20 +312,28 @@ public static class ProductionOrderEndpoints
     {
         var group = app.MapGroup("/api/production-orders").WithTags("Production orders");
 
-        group.MapGet("/", async (string? status, ProductionOrderService service, CancellationToken ct) =>
-                TypedResults.Ok(await service.ListAsync(EnumText.ParseFilter<ProductionOrderStatus>(status, "status"), ct)))
-            .WithSummary("Lists production orders, optionally by status.");
+        group.MapGet("/", async (
+                string? status, int? productId, bool? overdue, int? page, int? pageSize, string? sort,
+                ProductionOrderService service, CancellationToken ct) =>
+            {
+                var query = new ProductionOrderListQuery(
+                    EnumText.ParseFilter<ProductionOrderStatus>(status, "status"), productId, overdue ?? false, sort);
+                return TypedResults.Ok(await service.ListAsync(query, PageRequest.From(page, pageSize), ct));
+            })
+            .WithSummary("Lists production orders with filters (status, product, overdue), sorting and pagination.")
+            .WithDescription("`sort` accepts createdAt, dueDate, quantity or updatedAt; prefix with '-' for descending (default: -createdAt).");
 
         group.MapGet("/{id:int}", async (int id, ProductionOrderService service, CancellationToken ct) =>
                 TypedResults.Ok(await service.GetAsync(id, ct)))
             .WithSummary("Gets an order with the raw materials it needs and what is available.");
 
-        group.MapPost("/", async (CreateProductionOrderRequest request, ProductionOrderService service, CancellationToken ct) =>
+        group.MapPost("/", async (
+                CreateProductionOrderRequest request, ProductionOrderService service, TimeProvider clock, CancellationToken ct) =>
             {
                 new Validator()
                     .Check(request.ProductId > 0, "productId", "Product is required.")
                     .Check(request.Quantity > 0, "quantity", "Quantity must be positive.")
-                    .Check(request.DueDate is null || request.DueDate >= DateOnly.FromDateTime(DateTime.Today), "dueDate", "Due date cannot be in the past.")
+                    .Check(request.DueDate is null || request.DueDate >= DateOnly.FromDateTime(clock.GetLocalNow().DateTime), "dueDate", "Due date cannot be in the past.")
                     .ThrowIfInvalid();
 
                 var order = await service.CreateAsync(request, ct);

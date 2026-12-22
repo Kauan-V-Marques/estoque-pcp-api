@@ -16,9 +16,12 @@ namespace EstoquePcp.Tests.Infrastructure;
 /// criado pelas próprias migrations e apagado no final.
 /// Servidor: variável TEST_MARIADB (padrão: root/estoque em localhost:3306).
 /// </summary>
-public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
+public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     private readonly string _connectionString;
+
+    /// <summary>Connection string do banco exclusivo desta fábrica (para preparar cenários direto no SQL).</summary>
+    public string ConnectionString => _connectionString;
 
     public ApiFactory()
     {
@@ -34,6 +37,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     {
         builder.UseEnvironment("Testing");
         builder.UseSetting("ConnectionStrings:Estoque", _connectionString);
+        Configure(builder);
+    }
+
+    /// <summary>Ponto de extensão para fábricas com configuração extra (ex.: dados de exemplo).</summary>
+    protected virtual void Configure(IWebHostBuilder builder)
+    {
     }
 
     public Task InitializeAsync() => Task.CompletedTask;
@@ -50,6 +59,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     }
 }
 
+/// <summary>API com os dados de exemplo carregados na inicialização (Seed:SampleData=true), em um banco próprio.</summary>
+public sealed class SeededApiFactory : ApiFactory
+{
+    protected override void Configure(IWebHostBuilder builder) => builder.UseSetting("Seed:SampleData", "true");
+}
+
 [CollectionDefinition(Name)]
 public sealed class ApiCollection : ICollectionFixture<ApiFactory>
 {
@@ -63,6 +78,8 @@ public abstract class ApiTestBase(ApiFactory factory)
     {
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
     };
+
+    protected ApiFactory Factory { get; } = factory;
 
     protected HttpClient Client { get; } = factory.CreateClient();
 

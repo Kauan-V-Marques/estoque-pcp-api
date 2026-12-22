@@ -8,26 +8,51 @@ namespace EstoquePcp.Api.Features.Products;
 public sealed class ProductRepository(Db db)
 {
     private const string SelectProduct = """
-        SELECT id, sku, name, type, unit, unit_cost, quantity, min_quantity
+        SELECT id, sku, name, type, unit, unit_cost, quantity, min_quantity, version, created_at, updated_at
           FROM products
         """;
 
-    public async Task<IReadOnlyList<ProductResponse>> ListAsync(ProductType? type, string? search, CancellationToken ct)
+    private const string ListWhere = """
+         WHERE (@type IS NULL OR type = @type)
+           AND (@search IS NULL OR sku LIKE @search OR name LIKE @search)
+           AND (@belowMinimum = 0 OR (min_quantity > 0 AND quantity <= min_quantity))
+        """;
+
+    private static readonly Dictionary<string, string> SortColumns = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["name"] = "name",
+        ["sku"] = "sku",
+        ["quantity"] = "quantity",
+        ["unitCost"] = "unit_cost",
+        ["updatedAt"] = "updated_at"
+    };
+
+    public async Task<PagedResult<ProductResponse>> ListAsync(ProductListQuery query, PageRequest page, CancellationToken ct)
+    {
+        var orderBy = SortSpec.ToOrderBy(query.Sort, "name", SortColumns, "id");
+
         await using var connection = await db.OpenAsync(ct);
-        var rows = await connection.QueryAsync<ProductRow>(
+        using var results = await connection.QueryMultipleAsync(new CommandDefinition(
             $"""
              {SelectProduct}
-              WHERE (@type IS NULL OR type = @type)
-                AND (@search IS NULL OR sku LIKE @search OR name LIKE @search)
-              ORDER BY name
+             {ListWhere}
+              ORDER BY {orderBy}
+              LIMIT @limit OFFSET @offset;
+             SELECT COUNT(*) FROM products
+             {ListWhere};
              """,
             new
             {
-                type = type is null ? null : EnumText.ToText(type.Value),
-                search = string.IsNullOrWhiteSpace(search) ? null : $"%{search.Trim()}%"
-            });
-        return rows.Select(r => r.ToResponse()).ToList();
+                type = query.Type is null ? null : EnumText.ToText(query.Type.Value),
+                search = string.IsNullOrWhiteSpace(query.Search) ? null : $"%{query.Search.Trim()}%",
+                belowMinimum = query.BelowMinimum,
+                limit = page.PageSize,
+                offset = page.Offset
+            },
+            cancellationToken: ct));
+
+        var items = (await results.ReadAsync<ProductRow>()).Select(r => r.ToResponse()).ToList();
+        return PagedResult<ProductResponse>.Create(items, page, await results.ReadSingleAsync<long>());
     }
 
     public async Task<ProductResponse> GetAsync(int id, CancellationToken ct)
@@ -65,19 +90,31 @@ public sealed class ProductRepository(Db db)
         }
     }
 
-    public async Task<ProductResponse> UpdateAsync(int id, UpdateProductRequest request, CancellationToken ct)
+    /// <summary>
+    /// Atualiza os dados cadastrais. Com <paramref name="expectedVersion"/> (vindo do If-Match), só grava se
+    /// ninguém alterou o produto desde a leitura; senão responde 412 com a versão atual.
+    /// </summary>
+    public async Task<ProductResponse> UpdateAsync(int id, UpdateProductRequest request, int? expectedVersion, CancellationToken ct)
     {
         await using var connection = await db.OpenAsync(ct);
         var affected = await connection.ExecuteAsync(
             """
             UPDATE products
-               SET name = @name, unit = @unit, unit_cost = @unitCost, min_quantity = @minQuantity
+               SET name = @name, unit = @unit, unit_cost = @unitCost, min_quantity = @minQuantity, version = version + 1
              WHERE id = @id
+               AND (@expectedVersion IS NULL OR version = @expectedVersion)
             """,
-            new { id, name = request.Name!.Trim(), unit = request.Unit!.Trim(), request.UnitCost, request.MinQuantity });
+            new { id, name = request.Name!.Trim(), unit = request.Unit!.Trim(), request.UnitCost, request.MinQuantity, expectedVersion });
 
         if (affected == 0)
-            throw new NotFoundException($"Product {id} not found.");
+        {
+            var current = await connection.QuerySingleOrDefaultAsync<int?>(
+                "SELECT version FROM products WHERE id = @id", new { id });
+            if (current is null)
+                throw new NotFoundException($"Product {id} not found.");
+            throw new PreconditionFailedException(
+                $"Product {id} was changed by someone else (current version {current}). Reload it and try again.", current.Value);
+        }
         return await GetAsync(id, ct);
     }
 
