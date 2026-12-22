@@ -43,6 +43,11 @@ jobs:
       - name: Restore
         run: dotnet restore
 
+      - name: Audit dependencies
+        run: |
+          dotnet list package --include-transitive
+          dotnet list package --vulnerable --include-transitive
+
       - name: Build
         run: dotnet build --no-restore -c Release -warnaserror
 
