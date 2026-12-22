@@ -1,157 +1,213 @@
-# Estoque PCP API
+# Inventory & Production Planning API (Estoque PCP)
 
 ![CI](https://github.com/Kauan-V-Marques/estoque-pcp-api/actions/workflows/ci.yml/badge.svg)
 ![.NET](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)
 ![C#](https://img.shields.io/badge/C%23-14-239120?logo=csharp&logoColor=white)
 ![MariaDB](https://img.shields.io/badge/MariaDB-11.8-003545?logo=mariadb&logoColor=white)
 
-API REST para controle de estoque e **planejamento e controle da produção (PCP)** de uma pequena fábrica. Ela cadastra matérias-primas e produtos acabados, registra entradas e saídas, monta a lista de materiais de cada produto e executa ordens de produção que **consomem a matéria-prima e dão entrada no produto pronto em uma única transação**.
+REST API for inventory control and **production planning and control (PPC, "PCP" in Portuguese)** in a small factory. It registers raw materials and finished goods, records stock entries and exits, keeps the bill of materials of each product and runs production orders that **consume raw materials and add the finished product in a single database transaction**.
 
-## Funcionalidades
+## Contents
 
-- **Produtos:** matérias-primas e produtos acabados, com SKU único, unidade, custo e estoque mínimo
-- **Movimentações:** entradas e saídas com motivo e histórico completo. O saldo nunca fica negativo, e a linha do produto é travada (`SELECT ... FOR UPDATE`) para evitar duas saídas simultâneas
-- **Lista de materiais (BOM):** quanto de cada matéria-prima vai em uma unidade do produto acabado
-- **Ordens de produção:** `planned` → `in_progress` → `completed` (ou `cancelled`)
-  - mostra a necessidade de cada material e se há saldo suficiente
-  - ao concluir: baixa as matérias-primas, dá entrada no produto, calcula o custo de material e atualiza o custo unitário
-  - se faltar qualquer material, **nada é alterado** e a API responde quais itens faltam e quanto
-- **Relatórios:** produtos abaixo do mínimo com sugestão de compra, e valor do estoque por tipo
-- **Erros padronizados** em [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 422)
-- **Documentação interativa** com OpenAPI + [Scalar](https://scalar.com) em `/scalar`
+- [Features](#features)
+- [Architecture](#architecture)
+- [Data model](#data-model)
+- [Production order lifecycle](#production-order-lifecycle)
+- [Endpoints](#endpoints)
+- [Example: manufacturing 50 wall brackets](#example-manufacturing-50-wall-brackets)
+- [How to run](#how-to-run)
+- [Tests and CI](#tests-and-ci)
+- [Project structure](#project-structure)
 
-## Tecnologias
+## Features
 
-| | |
-|---|---|
-| Linguagem | C# 14 / .NET 10 (Minimal APIs) |
-| Banco | MariaDB 11.8 |
-| Acesso a dados | Dapper + MySqlConnector, com SQL escrito à mão |
-| Migrations | Scripts SQL versionados, aplicados na inicialização |
-| Testes | xUnit + `WebApplicationFactory`, com banco MariaDB real |
-| Infra | Docker, Docker Compose e GitHub Actions |
+- **Products:** raw materials and finished goods, with unique SKU, unit of measure, unit cost and minimum quantity
+- **Stock movements:** entries and exits with a reason and full history. The balance never goes negative, and the product row is locked (`SELECT ... FOR UPDATE`) so two simultaneous exits can't overdraw it
+- **Bill of materials (BOM):** how much of each raw material goes into one unit of a finished good
+- **Production orders:** `planned` → `in_progress` → `completed` (or `cancelled`), with an optional due date
+  - each order shows the requirement of every material and whether there is enough stock
+  - on completion: raw materials are consumed, the finished good is added to stock, the material cost is computed and the product's unit cost is updated
+  - if any material is short, **nothing changes** and the API answers with what is missing and how much
+- **Reports:** products below the minimum with a purchase suggestion, and stock valuation by product type
+- **Standard errors** as [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 422)
+- **Interactive docs** with OpenAPI + [Scalar](https://scalar.com) at `/scalar`, and a `/health` endpoint that checks the database
 
-> Por que Dapper e não Entity Framework? Aqui eu quis controle total do SQL: transações explícitas, travas de linha (`FOR UPDATE`) e consultas de relatório escritas à mão.
+## Architecture
 
-## Estrutura
+Vertical slices by feature on top of Minimal APIs. Data access is hand-written SQL with Dapper, so transactions and row locks are explicit.
 
-```text
-src/EstoquePcp.Api
-├── Data/            conexão, migrator e scripts SQL (Migrations/)
-├── Domain/          enums, exceções e regras da ordem de produção
-├── Features/
-│   ├── Products/          cadastro, histórico e lista de materiais
-│   ├── Stock/             movimentações e relatórios
-│   └── ProductionOrders/  ciclo de vida das ordens de produção
-├── Infrastructure/  tradução de exceções para Problem Details
-└── Program.cs
-tests/EstoquePcp.Tests
-├── ProductionOrderRulesTests.cs   testes de unidade das regras
-└── *ApiTests.cs                   testes de integração (API + MariaDB)
+```mermaid
+flowchart LR
+    client([HTTP client]) --> EP[Minimal API endpoints<br/>Products / Stock / ProductionOrders]
+    EP --> PR[ProductRepository]
+    EP --> SS[StockService]
+    EP --> POS[ProductionOrderService]
+    POS --> RULES[ProductionOrderRules<br/>pure domain logic]
+    POS --> SS
+    PR --> DB[(MariaDB 11.8)]
+    SS --> DB
+    POS --> DB
+    MIG[DatabaseMigrator<br/>versioned SQL scripts] --> DB
+    EH[ApiExceptionHandler<br/>Problem Details] -.-> client
 ```
 
-## Modelo de dados
+| Layer | Technology |
+|---|---|
+| Language | C# 14 / .NET 10 (Minimal APIs) |
+| Database | MariaDB 11.8 |
+| Data access | Dapper + MySqlConnector, hand-written SQL |
+| Migrations | Versioned SQL scripts embedded in the assembly, applied on startup (tracked in `schema_migrations`) |
+| API docs | OpenAPI + Scalar |
+| Tests | xUnit + `WebApplicationFactory`, against a real MariaDB |
+| Infra | Docker multi-stage build (non-root), Docker Compose, GitHub Actions, Dependabot |
+
+> Why Dapper instead of Entity Framework? I wanted full control of the SQL here: explicit transactions, row locks (`FOR UPDATE`) and hand-written report queries.
+
+### Completing a production order
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as ProductionOrderService
+    participant DB as MariaDB
+
+    C->>S: POST /api/production-orders/{id}/complete
+    S->>DB: BEGIN
+    S->>DB: SELECT order ... FOR UPDATE
+    S->>S: status must be in_progress (else 422)
+    S->>DB: SELECT BOM components ... FOR UPDATE
+    S->>S: requirements = quantity x BOM
+    alt any shortage
+        S->>DB: ROLLBACK
+        S-->>C: 422 + list of shortages
+    else enough material
+        S->>DB: UPDATE stock and INSERT "out" movements for each component
+        S->>DB: UPDATE stock and INSERT "in" movement for the finished good
+        S->>DB: UPDATE order (completed, material_cost) and product unit_cost
+        S->>DB: COMMIT
+        S-->>C: 200 + completed order
+    end
+```
+
+## Data model
 
 ```mermaid
 erDiagram
-    products ||--o{ bom_items : "produto acabado"
-    products ||--o{ bom_items : "componente"
-    products ||--o{ production_orders : "fabricado em"
-    products ||--o{ stock_movements : "movimenta"
-    production_orders |o--o{ stock_movements : "gera"
+    products ||--o{ bom_items : "finished good"
+    products ||--o{ bom_items : "component"
+    products ||--o{ production_orders : "manufactured in"
+    products ||--o{ stock_movements : "moves"
+    production_orders |o--o{ stock_movements : "generates"
 
     products {
         int id PK
         varchar sku UK
+        varchar name
         enum type "raw_material | finished_good"
-        decimal unit_cost
+        varchar unit
+        decimal unit_cost "CHECK >= 0"
         decimal quantity "CHECK >= 0"
-        decimal min_quantity
+        decimal min_quantity "CHECK >= 0"
+        datetime created_at
     }
     bom_items {
         int product_id PK, FK
         int component_id PK, FK
-        decimal quantity "por unidade"
+        decimal quantity "per unit, CHECK > 0"
     }
     production_orders {
         int id PK
         int product_id FK
-        decimal quantity
-        enum status
+        decimal quantity "CHECK > 0"
+        enum status "planned | in_progress | completed | cancelled"
+        date due_date "optional"
         decimal material_cost
+        datetime created_at
+        datetime started_at
+        datetime completed_at
     }
     stock_movements {
         bigint id PK
         int product_id FK
         enum type "in | out"
-        decimal quantity
-        int production_order_id FK "opcional"
+        decimal quantity "CHECK > 0"
+        varchar reason
+        int production_order_id FK "optional"
+        datetime created_at
     }
 ```
 
-## Ciclo da ordem de produção
+Quantities use `DECIMAL(14,3)` (kilograms, meters and units alike) and costs `DECIMAL(12,4)`, so there is no floating-point drift in stock balances.
+
+## Production order lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> planned: POST /api/production-orders
     planned --> in_progress: /start
-    in_progress --> completed: /complete (material suficiente)
-    in_progress --> in_progress: /complete com falta de material (422, nada muda)
+    in_progress --> completed: /complete (enough material)
+    in_progress --> in_progress: /complete with a shortage (422, nothing changes)
     planned --> cancelled: /cancel
     in_progress --> cancelled: /cancel
     completed --> [*]
     cancelled --> [*]
 ```
 
-Ao concluir, tudo acontece em **uma transação**: a ordem e as matérias-primas são travadas (`FOR UPDATE`), as saídas e a entrada do produto acabado são gravadas em `stock_movements` e o custo de material é calculado. Se faltar qualquer item, a transação é desfeita.
+Orders can only be created for finished goods that already have a bill of materials.
 
 ## Endpoints
 
-| Método | Rota | Descrição |
+| Method | Route | Description |
 |---|---|---|
-| GET | `/api/products?type=&search=` | Lista produtos |
-| POST | `/api/products` | Cadastra produto |
-| GET / PUT | `/api/products/{id}` | Consulta / atualiza |
-| GET | `/api/products/{id}/movements` | Histórico de movimentações |
-| GET / PUT | `/api/products/{id}/bom` | Lista de materiais |
-| POST | `/api/stock/movements` | Entrada ou saída de estoque |
-| GET | `/api/stock/low` | Produtos abaixo do mínimo |
-| GET | `/api/stock/valuation` | Valor do estoque |
-| GET / POST | `/api/production-orders` | Lista / cria ordens de produção |
-| GET | `/api/production-orders/{id}` | Ordem com necessidade de materiais |
-| POST | `/api/production-orders/{id}/start` | Inicia |
-| POST | `/api/production-orders/{id}/complete` | Conclui (consome materiais) |
-| POST | `/api/production-orders/{id}/cancel` | Cancela |
+| GET | `/api/products?type=&search=` | List products |
+| POST | `/api/products` | Create a product |
+| GET / PUT | `/api/products/{id}` | Get / update a product |
+| GET | `/api/products/{id}/movements?limit=` | Movement history |
+| GET / PUT | `/api/products/{id}/bom` | Bill of materials |
+| POST | `/api/stock/movements` | Stock entry or exit |
+| GET | `/api/stock/low` | Products below the minimum |
+| GET | `/api/stock/valuation` | Stock valuation by type |
+| GET / POST | `/api/production-orders?status=` | List / create production orders |
+| GET | `/api/production-orders/{id}` | Order with material requirements |
+| POST | `/api/production-orders/{id}/start` | Start |
+| POST | `/api/production-orders/{id}/complete` | Complete (consumes materials) |
+| POST | `/api/production-orders/{id}/cancel` | Cancel |
+| GET | `/health` | Health check (runs `SELECT 1` on the database) |
 
-### Exemplo: fabricar 50 suportes
+Enums travel as snake_case text in JSON and in query strings (`raw_material`, `in_progress`); an unknown value returns 400 with the allowed values.
+
+## Example: manufacturing 50 wall brackets
 
 ```bash
-# matérias-primas e produto acabado
+# raw materials and the finished good
 curl -X POST localhost:8080/api/products -H "Content-Type: application/json" \
-  -d '{"sku":"CHAPA-2MM","name":"Chapa de aco 2mm","type":"raw_material","unit":"kg","unitCost":12.5,"minQuantity":100}'
+  -d '{"sku":"CHAPA-2MM","name":"Steel sheet 2mm","type":"raw_material","unit":"kg","unitCost":12.5,"minQuantity":100}'
 curl -X POST localhost:8080/api/products -H "Content-Type: application/json" \
-  -d '{"sku":"PARAF-M6","name":"Parafuso M6","type":"raw_material","unit":"un","unitCost":0.35,"minQuantity":500}'
+  -d '{"sku":"PARAF-M6","name":"M6 screw","type":"raw_material","unit":"un","unitCost":0.35,"minQuantity":500}'
 curl -X POST localhost:8080/api/products -H "Content-Type: application/json" \
-  -d '{"sku":"SUP-01","name":"Suporte de parede","type":"finished_good","unit":"un","unitCost":0,"minQuantity":20}'
+  -d '{"sku":"SUP-01","name":"Wall bracket","type":"finished_good","unit":"un","unitCost":0,"minQuantity":20}'
 
-# compra de material
+# material purchase
 curl -X POST localhost:8080/api/stock/movements -H "Content-Type: application/json" \
-  -d '{"productId":1,"type":"in","quantity":300,"reason":"NF 1234"}'
+  -d '{"productId":1,"type":"in","quantity":300,"reason":"Invoice 1234"}'
 curl -X POST localhost:8080/api/stock/movements -H "Content-Type: application/json" \
-  -d '{"productId":2,"type":"in","quantity":1000,"reason":"NF 1235"}'
+  -d '{"productId":2,"type":"in","quantity":1000,"reason":"Invoice 1235"}'
 
-# 1 suporte = 1,2 kg de chapa + 4 parafusos
+# 1 bracket = 1.2 kg of steel sheet + 4 screws
 curl -X PUT localhost:8080/api/products/3/bom -H "Content-Type: application/json" \
   -d '[{"componentId":1,"quantity":1.2},{"componentId":2,"quantity":4}]'
 
-# ordem de produção
+# production order
 curl -X POST localhost:8080/api/production-orders -H "Content-Type: application/json" \
-  -d '{"productId":3,"quantity":50}'
+  -d '{"productId":3,"quantity":50,"dueDate":"2026-12-30"}'
 curl -X POST localhost:8080/api/production-orders/1/start
 curl -X POST localhost:8080/api/production-orders/1/complete
 ```
 
-Se faltar material, a conclusão é recusada com o detalhe do que falta:
+After completion, 60 kg of sheet and 200 screws leave stock, 50 brackets enter it, and the order records a material cost of 820.00 (unit cost 16.40).
+
+If any material is short, completion is refused with the details:
 
 ```json
 {
@@ -160,62 +216,64 @@ Se faltar material, a conclusão é recusada com o detalhe do que falta:
   "detail": "Not enough raw material to complete the order.",
   "details": {
     "shortages": [
-      { "componentId": 2, "sku": "PARAF-M6", "name": "Parafuso M6", "required": 200, "available": 120, "shortage": 80 }
+      { "componentId": 2, "sku": "PARAF-M6", "name": "M6 screw", "required": 200, "available": 120, "shortage": 80 }
     ]
   }
 }
 ```
 
-## Como rodar
+## How to run
 
-**Tudo com Docker** (API + MariaDB):
+**Everything with Docker** (API + MariaDB):
 
 ```bash
 docker compose up --build
 ```
 
-Depois abra http://localhost:8080/scalar.
+Then open http://localhost:8080/scalar.
 
-**Rodando a API no .NET** (com um MariaDB em `localhost:3306`, usuário `root` e senha `estoque`):
+**Running the API with the .NET SDK** (with a MariaDB on `localhost:3306`, user `root`, password `estoque`):
 
 ```bash
 docker compose up -d db
 dotnet run --project src/EstoquePcp.Api
 ```
 
-As tabelas são criadas automaticamente na primeira execução.
+The database and tables are created automatically on the first run. The connection string is `ConnectionStrings:Estoque` in `appsettings.json` and can be overridden with the `ConnectionStrings__Estoque` environment variable.
 
-## Testes
+## Tests and CI
 
 ```bash
 docker compose up -d db
 dotnet test
 ```
 
-Os 31 testes incluem:
+31 test cases:
 
-- **testes de unidade** das regras da ordem de produção
-- **testes de integração** que sobem a API inteira e usam um banco MariaDB real, criado só para os testes e apagado no final
+- **Unit tests** for the production order rules (lifecycle transitions, material requirements and cost)
+- **Integration tests** that boot the whole API with `WebApplicationFactory` and use a real MariaDB database, created just for the test run and dropped at the end
 
-Eles cobrem validações, SKU duplicado, saldo insuficiente, fluxo completo de produção e falta de material sem efeito colateral. No GitHub Actions, os testes rodam contra um MariaDB 11.8, e a imagem Docker é construída a cada push.
+They cover validation, duplicated SKU, insufficient stock, the full production flow and shortages with no side effects. To run them against another server, set `TEST_MARIADB` (e.g. `Server=127.0.0.1;Port=3307;User ID=root;Password=secret`).
 
-Para usar outro servidor nos testes, defina `TEST_MARIADB` (ex.: `Server=127.0.0.1;Port=3307;User ID=root;Password=senha`).
+On GitHub Actions the build runs with warnings as errors, the tests run against a MariaDB 11.8 service container and publish a TRX report as an artifact, and the Docker image is built on every push. Dependabot keeps NuGet packages, GitHub Actions and Docker base images up to date.
 
----
+## Project structure
 
-<details>
-<summary>English</summary>
+```text
+src/EstoquePcp.Api
+├── Data/            connection factory, migrator and SQL scripts (Migrations/)
+├── Domain/          enums, exceptions, validator and production order rules
+├── Features/
+│   ├── Products/          products, movement history and bill of materials
+│   ├── Stock/             stock movements and reports
+│   └── ProductionOrders/  production order lifecycle
+├── Infrastructure/  exception to Problem Details translation
+└── Program.cs
+tests/EstoquePcp.Tests
+├── ProductionOrderRulesTests.cs   unit tests for the rules
+└── *ApiTests.cs                   integration tests (API + MariaDB)
+```
 
-### Inventory & Production Planning API
+## License
 
-A REST API for inventory and production planning and control (PPC) in a small factory, built with **.NET 10 Minimal APIs, Dapper and MariaDB**.
-
-- Raw materials and finished goods, stock entries/exits with full history (row locking prevents concurrent overdrafts)
-- Bills of materials and production orders (`planned` → `in_progress` → `completed`/`cancelled`)
-- Completing an order consumes raw materials, adds finished goods and computes material cost **in a single transaction**; any shortage aborts everything and returns what is missing
-- Low-stock and inventory valuation reports, RFC 9457 Problem Details errors, OpenAPI + Scalar docs
-- 31 unit and integration tests against a real MariaDB; CI on GitHub Actions; Docker Compose for local runs
-
-Run: `docker compose up --build` and open http://localhost:8080/scalar.
-
-</details>
+[MIT](LICENSE)
