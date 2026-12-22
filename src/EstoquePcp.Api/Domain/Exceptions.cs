@@ -12,6 +12,14 @@ public sealed class BusinessRuleException(string message, object? details = null
     public object? Details { get; } = details;
 }
 
+/// <summary>
+/// A versão enviada em If-Match não é mais a atual: alguém alterou o recurso depois da leitura (HTTP 412).
+/// </summary>
+public sealed class PreconditionFailedException(string message, int currentVersion) : Exception(message)
+{
+    public int CurrentVersion { get; } = currentVersion;
+}
+
 /// <summary>Campos inválidos na requisição (HTTP 400).</summary>
 public sealed class RequestValidationException(IDictionary<string, string[]> errors)
     : Exception("One or more fields are invalid.")

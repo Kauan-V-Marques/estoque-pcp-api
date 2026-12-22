@@ -21,7 +21,13 @@ public sealed record ProductResponse(
     decimal UnitCost,
     decimal Quantity,
     decimal MinQuantity,
-    bool BelowMinimum);
+    bool BelowMinimum,
+    int Version,
+    DateTime CreatedAt,
+    DateTime UpdatedAt);
+
+/// <summary>Filtros da listagem de produtos (todos opcionais).</summary>
+public sealed record ProductListQuery(ProductType? Type, string? Search, bool BelowMinimum, string? Sort);
 
 public sealed record BomItemRequest(int ComponentId, decimal Quantity);
 
@@ -46,11 +52,15 @@ internal sealed class ProductRow
     public decimal UnitCost { get; init; }
     public decimal Quantity { get; init; }
     public decimal MinQuantity { get; init; }
+    public int Version { get; init; }
+    public DateTime CreatedAt { get; init; }
+    public DateTime UpdatedAt { get; init; }
 
     public ProductType ProductType => EnumText.Parse<ProductType>(Type);
 
     public ProductResponse ToResponse() =>
-        new(Id, Sku, Name, ProductType, Unit, UnitCost, Quantity, MinQuantity, MinQuantity > 0 && Quantity <= MinQuantity);
+        new(Id, Sku, Name, ProductType, Unit, UnitCost, Quantity, MinQuantity, MinQuantity > 0 && Quantity <= MinQuantity,
+            Version, CreatedAt, UpdatedAt);
 }
 
 internal sealed class MovementRow

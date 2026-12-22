@@ -1,6 +1,7 @@
 using Dapper;
 using EstoquePcp.Api.Data;
 using EstoquePcp.Api.Domain;
+using EstoquePcp.Api.Infrastructure;
 using MySqlConnector;
 
 namespace EstoquePcp.Api.Features.Stock;
@@ -12,7 +13,7 @@ internal sealed class StockSnapshot
     public decimal UnitCost { get; init; }
 }
 
-public sealed class StockService(Db db)
+public sealed class StockService(Db db, EstoqueMetrics metrics)
 {
     public async Task<MovementResult> RegisterMovementAsync(MovementRequest request, CancellationToken ct)
     {
@@ -39,13 +40,14 @@ public sealed class StockService(Db db)
             productCost = ProductionOrderRules.WeightedAverageCost(
                 stock.Quantity, stock.UnitCost, request.Quantity, request.Quantity * movementCost);
             await connection.ExecuteAsync(
-                "UPDATE products SET unit_cost = @productCost WHERE id = @productId",
+                "UPDATE products SET unit_cost = @productCost, version = version + 1 WHERE id = @productId",
                 new { productCost, productId = request.ProductId }, transaction);
         }
 
         var movementId = await ApplyMovementAsync(
             connection, transaction, request.ProductId, delta, request.Reason!.Trim(), null, movementCost);
         await transaction.CommitAsync(ct);
+        metrics.MovementRegistered(type, "manual");
 
         return new MovementResult(movementId, request.ProductId, type, request.Quantity, stock.Quantity + delta, productCost);
     }
@@ -102,7 +104,7 @@ public sealed class StockService(Db db)
         int productId, decimal delta, string reason, int? productionOrderId, decimal unitCost)
     {
         await connection.ExecuteAsync(
-            "UPDATE products SET quantity = quantity + @delta WHERE id = @productId",
+            "UPDATE products SET quantity = quantity + @delta, version = version + 1 WHERE id = @productId",
             new { productId, delta }, transaction);
 
         return await connection.ExecuteScalarAsync<long>(

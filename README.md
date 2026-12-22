@@ -37,8 +37,17 @@ REST API for inventory control and **production planning and control (PPC, "PCP"
   - **ABC curve:** products ranked by consumption value in a period (A = first 80% of the value, B = up to 95%, C = the rest)
   - **turnover:** entries, exits, average daily consumption and **days of cover** per product in a period
   - **valuation:** stock value by product type
-- **Standard errors** as [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 422)
-- **Interactive docs** with OpenAPI + [Scalar](https://scalar.com) at `/scalar`, and a `/health` endpoint that checks the database
+- **Listings** of products and production orders with filters, whitelisted sorting and pagination (production order pages load all bills of materials in one query)
+- **Optimistic concurrency:** each product has a `version` exposed as an `ETag`; updates with a stale `If-Match` get `412 Precondition Failed` instead of silently overwriting someone else's change, and `If-None-Match` returns `304`
+- **Audit fields:** `createdAt`/`updatedAt` on products and orders, `cancelledAt` on orders, and an `overdue` flag for open orders past their due date
+- **Standard errors** as [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) (400, 404, 409, 412, 422) with `instance`, `traceId` and `correlationId`
+- **Observability:**
+  - `X-Correlation-Id` is accepted (or generated), returned on every response and attached to every log line
+  - structured JSON logs outside development, with one log per request (method, path, status, duration)
+  - business metrics (`estoque.stock.movements`, `estoque.production_orders.completed`/`blocked`, material cost histogram) and ASP.NET Core metrics/traces through **OpenTelemetry**, exported over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
+  - `/health/live` (process up) and `/health/ready` (database reachable, server version, applied schema version and latency)
+- **Sample data:** with `Seed:SampleData=true` (on in Docker Compose and the `http` launch profile) an empty database is filled with a fictitious metalworking shop: purchases, bills of materials, a completed, an in-progress and a short-of-material order and a sale, so every report has something to show
+- **Interactive docs** with OpenAPI + [Scalar](https://scalar.com) at `/scalar`
 
 ## Architecture
 
@@ -70,6 +79,7 @@ flowchart LR
 | Migrations | Versioned SQL scripts embedded in the assembly, applied on startup (tracked in `schema_migrations`) |
 | API docs | OpenAPI + Scalar |
 | Tests | xUnit + `WebApplicationFactory`, against a real MariaDB |
+| Observability | Structured JSON logs, correlation ids, ASP.NET Core health checks, OpenTelemetry metrics and traces (OTLP) |
 | Infra | Docker multi-stage build (non-root), Docker Compose, GitHub Actions, Dependabot |
 
 > Why Dapper instead of Entity Framework? I wanted full control of the SQL here: explicit transactions, row locks (`FOR UPDATE`) and hand-written report queries.
@@ -120,7 +130,9 @@ erDiagram
         decimal unit_cost "CHECK >= 0"
         decimal quantity "CHECK >= 0"
         decimal min_quantity "CHECK >= 0"
+        int version "optimistic concurrency (ETag)"
         datetime created_at
+        datetime updated_at
     }
     bom_items {
         int product_id PK, FK
@@ -137,6 +149,8 @@ erDiagram
         datetime created_at
         datetime started_at
         datetime completed_at
+        datetime cancelled_at
+        datetime updated_at
     }
     stock_movements {
         bigint id PK
@@ -172,9 +186,9 @@ Orders can only be created for finished goods that already have a bill of materi
 
 | Method | Route | Description |
 |---|---|---|
-| GET | `/api/products?type=&search=` | List products |
+| GET | `/api/products?type=&search=&belowMinimum=&page=&pageSize=&sort=` | List products (sort: `name`, `sku`, `quantity`, `unitCost`, `updatedAt`; `-` prefix for descending) |
 | POST | `/api/products` | Create a product |
-| GET / PUT | `/api/products/{id}` | Get / update a product |
+| GET / PUT | `/api/products/{id}` | Get / update a product (`ETag`, `If-None-Match`, `If-Match`) |
 | GET | `/api/products/{id}/movements?limit=` | Movement history |
 | GET / PUT | `/api/products/{id}/bom` | Bill of materials |
 | POST | `/api/stock/movements` | Stock entry or exit |
@@ -185,14 +199,24 @@ Orders can only be created for finished goods that already have a bill of materi
 | GET | `/api/stock/abc?from=&to=&type=` | ABC curve by consumption value (default: last 30 days) |
 | GET | `/api/stock/turnover?from=&to=&type=` | Turnover and days of cover (default: last 30 days) |
 | GET | `/api/stock/valuation` | Stock valuation by type |
-| GET / POST | `/api/production-orders?status=` | List / create production orders |
+| GET / POST | `/api/production-orders?status=&productId=&overdue=&page=&pageSize=&sort=` | List / create production orders (sort: `createdAt`, `dueDate`, `quantity`, `updatedAt`) |
 | GET | `/api/production-orders/{id}` | Order with material requirements |
 | POST | `/api/production-orders/{id}/start` | Start |
 | POST | `/api/production-orders/{id}/complete` | Complete (consumes materials) |
 | POST | `/api/production-orders/{id}/cancel` | Cancel |
-| GET | `/health` | Health check (runs `SELECT 1` on the database) |
+| GET | `/health/live` | Liveness (the process answers) |
+| GET | `/health/ready`, `/health` | Readiness with database details |
 
 Enums travel as snake_case text in JSON and in query strings (`raw_material`, `in_progress`); an unknown value returns 400 with the allowed values.
+
+### Optimistic concurrency
+
+```bash
+curl -i localhost:8080/api/products/1          # ETag: "4"
+curl -i -X PUT localhost:8080/api/products/1 -H 'If-Match: "4"' -H "Content-Type: application/json" \
+  -d '{"name":"Steel sheet 2mm","unit":"kg","unitCost":12.9,"minQuantity":120}'
+# someone else saved first? -> 412 with "currentVersion": 5; reload and try again
+```
 
 Paginated listings return an envelope with the totals:
 
@@ -296,12 +320,12 @@ docker compose up -d db
 dotnet test
 ```
 
-65 test cases:
+113 test cases:
 
 - **Unit tests** for the production order rules (lifecycle transitions, material requirements and cost) and for the report math (ABC classification, days of cover, reorder suggestion, report periods, pagination, CSV escaping)
 - **Integration tests** that boot the whole API with `WebApplicationFactory` and use a real MariaDB database, created just for the test run and dropped at the end
 
-They cover validation, duplicated SKU, insufficient stock, the full production flow and shortages with no side effects, purchase costing, the paginated ledger and its CSV export, and every report (low stock, material requirements, ABC, turnover). To run them against another server, set `TEST_MARIADB` (e.g. `Server=127.0.0.1;Port=3307;User ID=root;Password=secret`).
+They cover validation, duplicated SKU, insufficient stock, the full production flow and shortages with no side effects, purchase costing, the paginated ledger and its CSV export, and every report (low stock, material requirements, ABC, turnover). Contract tests cover ETag/If-Match concurrency, sorting and paging errors, overdue orders, correlation ids in responses and Problem Details, malformed JSON, health checks and business metrics (read with a `MeterListener`), and a second API instance with its own database checks the sample data end to end. To run them against another server, set `TEST_MARIADB` (e.g. `Server=127.0.0.1;Port=3307;User ID=root;Password=secret`).
 
 On GitHub Actions the build runs with warnings as errors, the tests run against a MariaDB 11.8 service container and publish a TRX report as an artifact, and the Docker image is built on every push. Dependabot keeps NuGet packages, GitHub Actions and Docker base images up to date.
 
@@ -309,17 +333,20 @@ On GitHub Actions the build runs with warnings as errors, the tests run against 
 
 ```text
 src/EstoquePcp.Api
-├── Data/            connection factory, migrator and SQL scripts (Migrations/)
+├── Data/            connection factory, migrator, SQL scripts (Migrations/) and sample data seeder
 ├── Domain/          enums, exceptions, validator, paging, production order rules and report math
 ├── Features/
 │   ├── Products/          products, movement history and bill of materials
 │   ├── Stock/             stock movements, ledger and analytical reports
 │   └── ProductionOrders/  production order lifecycle
-├── Infrastructure/  exception to Problem Details translation, CSV writer
+├── Infrastructure/  Problem Details, correlation id middleware, ETags, health checks, metrics, CSV writer
 └── Program.cs
 tests/EstoquePcp.Tests
 ├── ProductionOrderRulesTests.cs   unit tests for the rules
 ├── InventoryAnalyticsTests.cs     unit tests for the report math
+├── InfrastructureTests.cs         unit tests for sorting, ETags and correlation ids
+├── ApiContractTests.cs            HTTP contract: concurrency, paging, errors, health, metrics
+├── SampleDataTests.cs             seeded instance with its own database
 └── *ApiTests.cs                   integration tests (API + MariaDB)
 ```
 
